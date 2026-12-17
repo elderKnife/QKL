@@ -462,6 +462,7 @@ class BcosClient:
                            bin_data=None, gasPrice=30000000,
                            packet_type=ChannelPack.TYPE_RPC,
                            from_account_signer=None):
+        t1_prepare_ns = time.time_ns()
         cmd = "sendRawTransaction"
         if to_address != "":
             common.check_and_format_address(to_address)
@@ -496,6 +497,7 @@ class BcosClient:
         txmap["fiscoChainId"] = self.fiscoChainId
         txmap["groupId"] = self.groupid
         txmap["extraData"] = ""
+        t2_encoded_ns = time.time_ns()
         #print("\n>>>>functiondata ",functiondata)
         signtx = SignTx()
         # 关键流程：对交易签名，重构后全部统一到 SignTx 类(client/signtransaction.py)完成
@@ -511,7 +513,15 @@ class BcosClient:
         # print("@@@@@rawTransaction : ",encode_hex(signedTxResult.rawTransaction))
         # signedTxResult.rawTransaction是二进制的，要放到rpc接口里要encode下
         params = [self.groupid, encode_hex(signed_result.rawTransaction)]
+        t3_signed_ns = time.time_ns()
         result = self.common_request(cmd, params, packet_type)
+        t4_rpc_ack_ns = time.time_ns()
+        self.last_tx_timestamps = {
+            "t1_tx_prepare_ns": t1_prepare_ns,
+            "t2_abi_encoded_ns": t2_encoded_ns,
+            "t3_tx_signed_ns": t3_signed_ns,
+            "t4_rpc_ack_ns": t4_rpc_ack_ns,
+        }
         return result
 
     # 发送交易后等待共识完成，检索receipt

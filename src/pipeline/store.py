@@ -66,6 +66,27 @@ class Store:
         with self.connect() as conn:
             return self.unpack(conn.execute("SELECT * FROM objects WHERE kind=? AND id=?",(kind,key)).fetchone())
 
+    def get_many(self, kind, keys):
+        """Read a batch of inputs in one SQLite snapshot, keyed independently of row order.
+
+        Keep unreadable JSON associated with its ID so one damaged batch does not
+        prevent verification of the other batches in the group.
+        """
+        keys = list(dict.fromkeys(keys))
+        if not keys:
+            return {}
+        placeholders = ','.join('?' for _ in keys)
+        with self.connect() as conn:
+            rows = conn.execute(f'SELECT * FROM objects WHERE kind=? AND id IN ({placeholders})',
+                                (kind, *keys)).fetchall()
+        result = {}
+        for row in rows:
+            try:
+                result[row['id']] = self.unpack(row)
+            except (ValueError, TypeError):
+                result[row['id']] = {'id': row['id'], 'readError': 'stored batch JSON is unreadable'}
+        return result
+
     def all(self, kind, omit=()):
         with self.connect() as conn:
             if omit:

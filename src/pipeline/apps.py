@@ -68,6 +68,14 @@ def edge_app(config, spec):
     @app.post('/api/v2/packets/<pid>/retry')
     def retry(pid):
         return jsonify(rt.deliver(pid))
+
+    @app.post('/api/v2/commands')
+    def receive_v2_command():
+        return jsonify(rt.receive_v2_command(read_json(request)))
+
+    @app.get('/api/v2/commands')
+    def list_v2_commands():
+        return page(rt.verified_commands())
     return app
 
 
@@ -150,6 +158,15 @@ def grid_app(config):
     def verify_group(gid):
         return jsonify(rt.verify_group(gid))
 
+    @app.post('/api/v2/groups/<gid>/simulate-tamper')
+    def simulate_group_tamper(gid):
+        body = request.get_json(silent=True) or {}
+        return jsonify(rt.simulate_group_tamper(gid, body))
+
+    @app.post('/api/v2/groups/<gid>/restore')
+    def restore_group(gid):
+        return jsonify(rt.restore_group_originals(gid))
+
     @app.get('/api/v2/batches')
     def batches():
         return page([{**r['payload']['batch'], **r['state'], 'createdAt': r['createdAt']}
@@ -161,7 +178,9 @@ def grid_app(config):
 
     @app.get('/api/v2/groups')
     def groups():
-        return page([{**r['payload']['group'], **r['state'], 'createdAt': r['createdAt']} for r in rt.store.all('group')])
+        return page([{**r['payload']['group'], **r['state'],
+                      'simulatedTamper': rt.store.setting('group-tampered:' + r['id']) or [],
+                      'createdAt': r['createdAt']} for r in rt.store.all('group')])
 
     @app.get('/api/v2/groups/<gid>')
     def group(gid):

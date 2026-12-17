@@ -11,6 +11,10 @@ from .protocol import digest, identifier, require
 COMMAND_SCHEMA = 'GRID-COMMAND-V2'
 COMMAND_BATCH_SCHEMA = 'GRID-COMMAND-BATCH-V2'
 COMMAND_RECEIPT_SCHEMA = 'VPP-COMMAND-VERIFIED-V2'
+GRID_EDGE_COMMAND_SCHEMA = 'GRID-EDGE-COMMAND-V2'
+GRID_SIGNED_DIGEST_SCHEMA = 'GRID-SIGNED-DIGEST-V2'
+VPP_EDGE_TASK_SCHEMA = 'VPP-EDGE-TASK-V2'
+EDGE_COMMAND_RECEIPT_SCHEMA = 'EDGE-COMMAND-VERIFIED-V2'
 COMMAND_PREFIX = b'QKL-COMMAND-LEAF-V2:'
 COMMAND_ROOT_RULE = 'COMMAND-MERKLE-V2/CANON-JSON-V1'
 MAX_TARGETS = 300
@@ -105,3 +109,87 @@ def validate_envelope(config, envelope, vpp_id):
     targets = validate_targets(config, [{k: c.get(k) for k in ('vppId', 'edgeId', 'deviceId')} for c in commands], envelope['mode'])
     types = {t['deviceId']: t['deviceType'] for t in targets}
     require(all(c.get('deviceType') == types[c['deviceId']] for c in commands), 'command device type mismatch', 'TARGET_MISMATCH')
+
+
+def build_edge_instruction(*, release_id, dispatch_id, grid_id, vpp_id, edge_id, issued_at, commands):
+    ordered = sorted(commands, key=lambda c: c['commandId'])
+    return {
+        'schemaVersion': GRID_EDGE_COMMAND_SCHEMA,
+        'releaseId': identifier(release_id),
+        'dispatchId': identifier(dispatch_id),
+        'gridId': identifier(grid_id),
+        'vppId': identifier(vpp_id),
+        'edgeId': identifier(edge_id),
+        'issuedAt': valid_time(issued_at),
+        'commandCount': len(ordered),
+        'commands': ordered,
+    }
+
+
+def compute_instruction_digest(edge_instruction):
+    return hashlib.sha256(canonical_bytes(edge_instruction)).hexdigest()
+
+
+def build_signed_digest_payload(*, release_id, dispatch_id, grid_id, vpp_id, edge_id, issued_at, command_count, command_digest):
+    return {
+        'schemaVersion': GRID_SIGNED_DIGEST_SCHEMA,
+        'releaseId': identifier(release_id),
+        'dispatchId': identifier(dispatch_id),
+        'gridId': identifier(grid_id),
+        'vppId': identifier(vpp_id),
+        'edgeId': identifier(edge_id),
+        'issuedAt': valid_time(issued_at),
+        'commandCount': int(command_count),
+        'commandDigest': digest(command_digest),
+    }
+
+
+def validate_edge_task_bundle(config, body, edge_spec):
+    require(isinstance(body, dict), 'edge command body must be an object')
+    task = body.get('vppTask')
+    signed_digest = body.get('gridSignedDigest')
+    task_fields = {'schemaVersion', 'taskId', 'releaseId', 'dispatchId', 'gridId', 'vppId',
+                   'edgeId', 'taskAction', 'dispatchedAt', 'issuedAt', 'commandCount',
+                   'commands', 'gridCommandDigest'}
+    digest_fields = {'schemaVersion', 'releaseId', 'dispatchId', 'gridId', 'vppId',
+                     'edgeId', 'issuedAt', 'commandCount', 'commandDigest'}
+    require(isinstance(task, dict) and set(task) == task_fields, 'invalid VPP task fields')
+    require(task['schemaVersion'] == VPP_EDGE_TASK_SCHEMA, 'unsupported VPP task schema')
+    require(isinstance(signed_digest, dict) and set(signed_digest) == digest_fields, 'invalid GRID signed digest fields')
+    require(signed_digest['schemaVersion'] == GRID_SIGNED_DIGEST_SCHEMA, 'unsupported GRID signed digest schema')
+    for key in ('taskId', 'releaseId', 'dispatchId', 'gridId', 'vppId', 'edgeId'):
+        identifier(task[key])
+    valid_time(task['dispatchedAt'])
+    valid_time(task['issuedAt'])
+    digest(task['gridCommandDigest'])
+    digest(signed_digest['commandDigest'])
+    require(task['vppId'] == edge_spec['vppId'] and task['edgeId'] == edge_spec['edgeId'],
+            'task target does not match this edge node', 'TARGET_MISMATCH')
+    require(task['gridId'] == config['grid']['gridId'], 'unknown GRID identity', 'IDENTITY_NOT_ALLOWED')
+    for key in ('releaseId', 'dispatchId', 'gridId', 'vppId', 'edgeId', 'issuedAt', 'commandCount'):
+        require(signed_digest.get(key) == task.get(key), f'signed digest {key} differs from VPP task', 'TARGET_MISMATCH')
+    commands = task['commands']
+    require(isinstance(commands, list) and 1 <= len(commands) <= len(edge_spec['devices'])
+            and task['commandCount'] == len(commands), 'invalid edge task command count')
+    allowed = {d['deviceId']: d['deviceType'] for d in edge_spec['devices']}
+    seen_ids, seen_devices = set(), set()
+    for cmd in commands:
+        require(isinstance(cmd, dict) and cmd.get('schemaVersion') == COMMAND_SCHEMA, 'invalid command in edge task')
+        require(cmd.get('edgeId') == edge_spec['edgeId'] and cmd.get('vppId') == edge_spec['vppId'],
+                'command target mismatch for edge', 'TARGET_MISMATCH')
+        require(cmd.get('deviceId') in allowed and cmd.get('deviceType') == allowed[cmd['deviceId']],
+                'device does not belong to this edge', 'TARGET_MISMATCH')
+        require(all(cmd.get(k) == task[k] for k in ('dispatchId', 'releaseId', 'gridId', 'vppId', 'issuedAt')),
+                'command metadata differs from task', 'TARGET_MISMATCH')
+        require(cmd.get('action') == 'set_active_power_kw' and isinstance(cmd.get('params'), dict), 'invalid command action')
+        require(cmd['commandId'] not in seen_ids and cmd['deviceId'] not in seen_devices, 'duplicate command in edge task', 'DUPLICATE_ID')
+        seen_ids.add(cmd['commandId'])
+        seen_devices.add(cmd['deviceId'])
+    reconstructed = build_edge_instruction(
+        release_id=task['releaseId'], dispatch_id=task['dispatchId'], grid_id=task['gridId'],
+        vpp_id=task['vppId'], edge_id=task['edgeId'], issued_at=task['issuedAt'], commands=commands,
+    )
+    recomputed_digest = compute_instruction_digest(reconstructed)
+    require(recomputed_digest == signed_digest['commandDigest'] and recomputed_digest == task['gridCommandDigest'],
+            'recomputed GRID instruction digest differs from signed digest', 'ROOT_MISMATCH')
+    return task, signed_digest, recomputed_digest

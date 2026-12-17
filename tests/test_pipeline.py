@@ -188,6 +188,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result['comparisonMs'],result['comparisonNs']/1e6)
         self.assertTrue(result['rootsEqual'])
         self.assertEqual(len(result['batchChecks']),40)
+        self.assertTrue(result['manifestAuthenticated'])
+        self.assertEqual(result['manifestRootHash'],result['chainRootHash'])
+        self.assertEqual(result['failedBatchCount'],0)
         # Simulate disk corruption of two different GRID-owned originals, retaining all cached roots.
         for index in (0, 39):
             bid = group['batches'][index]['batchId']
@@ -201,7 +204,97 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result['recordCount'], 12000)
         self.assertEqual(result['batchCount'], 40)
         self.assertTrue({group['batches'][i]['batchId'] for i in (0, 39)}.issubset({f['batchId'] for f in result['failures']}))
+        self.assertEqual(result['failedBatchCount'],2)
+        self.assertEqual(result['matchedBatchCount'],38)
+        self.assertEqual([r['sequence'] for r in result['failedBatches']],[1,40])
+        self.assertEqual(len(result['batchChecks']),40)
         self.assertEqual(len(self.grid.store.all('verification')), 2)
+
+    def test_authenticated_manifest_uses_one_group_read_and_one_rehash_per_batch(self):
+        group=self.group()
+        from src.pipeline.group_verification import records_root as hash_records
+        with patch.object(self.chain,'read',wraps=self.chain.read) as read, \
+             patch.object(self.grid.store,'get_many',wraps=self.grid.store.get_many) as snapshot, \
+             patch('src.pipeline.group_verification.records_root',wraps=hash_records) as rehash:
+            result=self.grid.verify_group(group['groupId'])
+        self.assertEqual(result['status'],'PASS')
+        self.assertEqual(read.call_count,1)
+        self.assertEqual(read.call_args.args,(group['groupId'],))
+        self.assertEqual(snapshot.call_count,1)
+        self.assertEqual(rehash.call_count,40)
+        self.assertEqual(result['chainReadScope'],'GROUP_ONLY')
+        self.assertGreaterEqual(result['localizationMs'],0)
+
+    def test_missing_invalid_and_modified_batches_keep_correct_ids_and_all_40_positions(self):
+        group=self.group()
+        ids=[b['batchId'] for b in group['batches']]
+        with self.grid.store.connect() as conn:
+            conn.execute('DELETE FROM objects WHERE kind=? AND id=?',('batch',ids[0]))
+        for index,change in [(16,lambda b:b['records'][0].update(value=999.123)),
+                             (27,lambda b:b['records'][0].update(timestamp='invalid')),
+                             (30,lambda b:b['records'].pop()),
+                             (31,lambda b:b.update(sequence=999))]:
+            row=self.grid.store.get('batch',ids[index])
+            payload=row['payload']
+            change(payload['batch'])
+            with self.grid.store.connect() as conn:
+                conn.execute('UPDATE objects SET input=? WHERE kind=? AND id=?',(json.dumps(payload),'batch',ids[index]))
+        with self.grid.store.connect() as conn:
+            conn.execute('UPDATE objects SET input=? WHERE kind=? AND id=?',('{broken','batch',ids[35]))
+        result=self.grid.verify_group(group['groupId'])
+        self.assertEqual(result['status'],'FAIL')
+        self.assertTrue(result['manifestAuthenticated'])
+        self.assertEqual(result['failedBatchCount'],6)
+        checks={r['batchId']:r for r in result['batchChecks']}
+        self.assertEqual(len(checks),40)
+        self.assertEqual(checks[ids[0]]['status'],'MISSING_DATA')
+        self.assertEqual(checks[ids[16]]['status'],'ROOT_MISMATCH')
+        self.assertEqual(checks[ids[27]]['status'],'INVALID_DATA')
+        self.assertIn('COUNT_MISMATCH',checks[ids[30]]['issues'])
+        self.assertEqual(checks[ids[31]]['status'],'METADATA_MISMATCH')
+        self.assertEqual(checks[ids[35]]['status'],'UNREADABLE_DATA')
+        self.assertEqual(checks[ids[1]]['status'],'PASS')
+        self.assertEqual(checks[ids[39]]['sequence'],40)
+        self.assertEqual(checks[ids[39]]['status'],'PASS')
+        self.assertEqual([r['sequence'] for r in result['failedBatches']],[1,17,28,31,32,36])
+        self.assertEqual(result['matchedBatchCount'],34)
+
+    def test_tampered_manifest_even_with_updated_declared_root_and_signature_cannot_accuse_batches(self):
+        group=self.group()
+        group['batches'][16]['rootHash']='0'*64
+        group['rootHash']=group_root(group['batches'])
+        payload={'group':group,'signature':sign(self.signers['vpp-a'],group)}
+        with self.grid.store.connect() as conn:
+            conn.execute('UPDATE objects SET input=? WHERE kind=? AND id=?',(json.dumps(payload),'group',group['groupId']))
+        self.grid.store.update('group',group['groupId'],manifestAuthenticated=True)
+        with patch('src.pipeline.group_verification.records_root') as rehash:
+            result=self.grid.verify_group(group['groupId'])
+        self.assertEqual(result['status'],'FAIL')
+        self.assertFalse(result['manifestAuthenticated'])
+        self.assertEqual(result['manifestStatus'],'MISMATCH')
+        self.assertEqual(result['failedBatches'],[])
+        self.assertIsNone(result['failedBatchCount'])
+        self.assertIsNone(result['localizationMs'])
+        self.assertTrue(all(r['matches'] is None for r in result['batchChecks']))
+        rehash.assert_not_called()
+
+    def test_invalid_manifest_and_chain_failure_do_not_produce_batch_verdicts(self):
+        group=self.group()
+        with patch.object(self.chain,'read',side_effect=ProtocolError('CHAIN_UNAVAILABLE','offline')):
+            result=self.grid.verify_group(group['groupId'])
+        self.assertEqual(result['status'],'ERROR')
+        self.assertEqual(result['manifestStatus'],'CHAIN_ERROR')
+        self.assertEqual(result['failedBatches'],[])
+        self.assertIsNone(result['comparisonMs'])
+        group['batches'].pop()
+        with self.grid.store.connect() as conn:
+            payload={'group':group,'signature':sign(self.signers['vpp-a'],group)}
+            conn.execute('UPDATE objects SET input=? WHERE kind=? AND id=?',(json.dumps(payload),'group',group['groupId']))
+        result=self.grid.verify_group(group['groupId'])
+        self.assertEqual(result['manifestStatus'],'INVALID')
+        self.assertEqual(result['localizationStatus'],'UNAVAILABLE')
+        self.assertEqual(result['failedBatches'],[])
+        self.assertIsNone(result['matchedBatchCount'])
 
     def test_root_comparison_clock_excludes_tree_build_and_chain_query(self):
         from src.pipeline.grid import compare_roots
@@ -303,6 +396,21 @@ class PipelineTests(unittest.TestCase):
             self.assertIn('page=2',req.call_args[0][1])
             client.get('/api/v2/vpps/vpp-b/edge-packets?page=3')
             self.assertIn(':8202/api/v2/edge-packets?page=3',req.call_args[0][1])
+
+    def test_reversible_simulate_tamper_traces_faulty_batches_and_restores_originals(self):
+        group = self.group()
+        gid = group['groupId']
+        tampered = self.grid.simulate_group_tamper(gid, {'sequences': [8, 25]})
+        self.assertEqual(tampered['status'], 'FAIL')
+        self.assertTrue(tampered['traceability']['triggered'])
+        self.assertEqual(tampered['traceability']['tracedFailedSequences'], [8, 25])
+        self.assertEqual(tampered['failedBatchCount'], 2)
+        self.assertEqual(len(self.grid.group(gid)['simulatedTamper']), 2)
+        restored = self.grid.restore_group_originals(gid)
+        self.assertEqual(restored['status'], 'PASS')
+        self.assertFalse(restored['traceability']['triggered'])
+        self.assertEqual(restored['failedBatchCount'], 0)
+        self.assertEqual(self.grid.group(gid)['simulatedTamper'], [])
 
 
 if __name__=='__main__':

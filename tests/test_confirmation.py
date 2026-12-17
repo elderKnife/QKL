@@ -34,6 +34,9 @@ class ConfirmationTests(unittest.TestCase):
         self.assertIsNone(result['receiptLatencyMs'])
         self.assertEqual(result['confirmationMethod'],'CHAIN_STATE')
         self.assertEqual(result['confirmationPollCount'],2)
+        self.assertIn('stageTimeline', result)
+        self.assertTrue({'t0', 't1', 't2', 't3', 't4', 't5', 't6', 't7'}.issubset(set(result['stageTimestamps'])))
+        self.assertIn('t4_minus_t3_rpcSendMs', result['candidateLatenciesMs'])
         anchor.client.get_receipt.assert_called_once_with('0x'+'1'*64)
 
     def test_wrong_root_or_actual_publisher_cannot_confirm(self):

@@ -43,6 +43,7 @@ class SubmittedTransaction:
     tx_hash: str
     started_ns: int
     acknowledged_ns: int
+    stage_timestamps: dict | None = None
 
     @property
     def broadcast_latency_ms(self) -> float:
@@ -143,6 +144,25 @@ class ChainClient:
             except Exception as exc:
                 raise ProtocolError('CHAIN_UNAVAILABLE', f'read receipt failed: {exc}', retryable=True) from exc
 
+    def get_block_timestamp(self, block_number: int) -> int | None:
+        with self._lock:
+            try:
+                block = self._client.getBlockByNumber(block_number, False)
+            except Exception:
+                return None
+        if not isinstance(block, dict):
+            return None
+        raw_ts = block.get('timestamp')
+        if raw_ts is None:
+            return None
+        if isinstance(raw_ts, int):
+            return raw_ts
+        s = str(raw_ts).strip()
+        try:
+            return int(s, 16) if s.startswith(('0x', '0X')) else int(s)
+        except ValueError:
+            return None
+
     # -- contract interaction ---------------------------------------------
     def deploy(self, abi: list, bytecode: str, args: list | None = None) -> ChainResult:
         with self._lock:
@@ -171,15 +191,24 @@ class ChainClient:
         success; receiving a transaction hash is only RPC acknowledgement.
         """
         with self._lock:
+            wall_started_ns = time.time_ns()
             started = time.perf_counter_ns()
             try:
                 tx_hash = self._client.sendRawTransaction(to_address, abi, fn_name, args or [])
             except Exception as exc:
                 raise ProtocolError('TX_OUTCOME_UNKNOWN', f'broadcast {fn_name} outcome unknown: {exc}', retryable=True) from exc
             acknowledged = time.perf_counter_ns()
+            wall_ack_ns = time.time_ns()
+            sdk_stages = getattr(self._client, 'last_tx_timestamps', None)
+            stages = dict(sdk_stages) if isinstance(sdk_stages, dict) else {
+                't1_tx_prepare_ns': wall_started_ns,
+                't2_abi_encoded_ns': wall_started_ns,
+                't3_tx_signed_ns': wall_started_ns,
+                't4_rpc_ack_ns': wall_ack_ns,
+            }
         if not isinstance(tx_hash, str) or re.fullmatch(r'0x[0-9a-fA-F]{64}', tx_hash) is None:
             raise ProtocolError('TX_OUTCOME_UNKNOWN', 'submission returned no valid transaction hash', retryable=True)
-        return SubmittedTransaction(tx_hash, started, acknowledged)
+        return SubmittedTransaction(tx_hash, started, acknowledged, stages)
 
     def call(self, to_address: str, abi: list, fn_name: str, args: list | None = None) -> Any:
         with self._lock:

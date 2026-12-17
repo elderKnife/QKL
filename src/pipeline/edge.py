@@ -8,7 +8,8 @@ from ..edge.service import EdgeRuntime as LegacyEdge
 from ..common.config import data_path
 from ..common.models import new_id, utc_iso
 from .anchors import Anchors
-from .protocol import EDGE_SCHEMA, records_root, edge_batch_id, sign, require, identifier, positive
+from .command_protocol import EDGE_COMMAND_RECEIPT_SCHEMA, validate_edge_task_bundle
+from .protocol import EDGE_SCHEMA, records_root, edge_batch_id, sign, verify_signature, require, identifier, positive
 from .store import Store
 
 
@@ -144,9 +145,67 @@ class EdgeRuntime(LegacyEdge):
     def state(self):
         summaries = self.summaries()
         latest = summaries[-1] if summaries else None
+        commands = self.store.all('command')
         return {'edgeId':self.edge_id,'vppId':self.spec['vppId'],'deviceCount':30,
                 'devices':list(self.devices),'deviceState':self.device_state,
                 'collection':self.collection_state(),'blockchain':'EDGE ROOT ANCHOR V2',
                 'chainAccount':self.config['subjects'].get(self.edge_id),
                 'lastError':self.store.setting('lastError'),
-                'latest':latest,'packetCount':len(summaries)}
+                'latest':latest,'packetCount':len(summaries),
+                'verifiedCommandCount':len(commands),
+                'latestCommand':commands[-1]['state'].get('receipt') if commands else None}
+
+    def receive_v2_command(self, body):
+        """Verify VPP task + GRID private-key signed instruction digest via GRID public key."""
+        started = time.perf_counter_ns()
+        vpp_task, signed_digest, recomputed_digest = validate_edge_task_bundle(self.config, body, self.spec)
+        trusted_vpp = self.config['grid']['trustedVpps'].get(self.spec['vppId'])
+        require(trusted_vpp is not None, 'unknown VPP public key', 'IDENTITY_NOT_ALLOWED')
+        verify_signature(vpp_task, body.get('vppSignature'), trusted_vpp)
+        # Core verification: use GRID public key on Edge to verify GRID's signature over the command digest!
+        verify_signature(signed_digest, body.get('gridDigestSignature'), self.trusted_grid)
+        verify_ms = (time.perf_counter_ns() - started) / 1e6
+
+        with self.lock:
+            existing = self.store.get('command', vpp_task['dispatchId'])
+            if existing is not None:
+                require(existing['payload']['gridSignedDigest']['commandDigest'] == recomputed_digest,
+                        'conflicting command digest for same dispatchId', 'IDEMPOTENCY_CONFLICT')
+                return {'receipt': existing['state']['receipt'], 'signature': existing['state']['signature']}
+            receipt = {
+                'schemaVersion': EDGE_COMMAND_RECEIPT_SCHEMA,
+                'taskId': vpp_task['taskId'],
+                'dispatchId': vpp_task['dispatchId'],
+                'releaseId': vpp_task['releaseId'],
+                'gridId': signed_digest['gridId'],
+                'vppId': self.spec['vppId'],
+                'edgeId': self.edge_id,
+                'commandCount': vpp_task['commandCount'],
+                'deviceIds': [c['deviceId'] for c in vpp_task['commands']],
+                'commandDigest': recomputed_digest,
+                'digestMatched': True,
+                'gridKeyId': self.trusted_grid['keyId'],
+                'gridPublicKeyPrefix': self.trusted_grid['publicKey'][:24] + '...',
+                'gridSignatureVerified': True,
+                'vppSignatureVerified': True,
+                'verifyDurationMs': verify_ms,
+                'verifiedAt': utc_iso(),
+                'status': 'VERIFIED',
+            }
+            receipt_sig = sign(self.signer, receipt)
+            self.store.insert(
+                'command',
+                vpp_task['dispatchId'],
+                {
+                    'vppTask': vpp_task,
+                    'vppSignature': body.get('vppSignature'),
+                    'gridSignedDigest': signed_digest,
+                    'gridDigestSignature': body.get('gridDigestSignature'),
+                },
+                {'status': 'VERIFIED', 'receipt': receipt, 'signature': receipt_sig},
+            )
+        return {'receipt': receipt, 'signature': receipt_sig}
+
+    def verified_commands(self):
+        return [{**r['payload']['vppTask'], **r['state'], 'createdAt': r['createdAt']}
+                for r in self.store.all('command')]

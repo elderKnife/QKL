@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, date, query, short, type Row, type Page, emptyPage } from './api'
+import ChainTimestampInspector from './ChainTimestampInspector.vue'
 
 const props = defineProps<{ selectedVpp: string }>()
 const catalog = ref<Row[]>([])
@@ -29,7 +30,13 @@ const ms = (value: unknown, digits = 2) => typeof value === 'number' ? value.toF
 const comparisonTime = (value: Row | null | undefined) => typeof value?.comparisonNs === 'number' ? ms(value.comparisonNs / 1e6, 6) : '未记录'
 const releaseComparisonTime = (value: Row) => value.vppCount === 1 ? comparisonTime(value) : '历史多 VPP 发布，见详情'
 const fullVerificationTime = (receipt: Row | undefined) => ms(receipt?.totalVerificationMs ?? (receipt?.timingVersion ? undefined : receipt?.verificationMs))
-const statusName = (value: string) => ({ VERIFIED: '核验成功', PUBLISHING: '发布中', BUILT: '已生成', ANCHORED: '已上链', PARTIAL: '部分成功', ERROR: '核验未完成' }[value] || value)
+const statusName = (value: string) => ({ VERIFIED: '验签核验成功', PUBLISHING: '发布中', BUILT: '已生成', ANCHORED: '已上链', PARTIAL: '部分成功', ERROR: '核验未完成' }[value] || value)
+const edgeSummaryText = (r: Row) => {
+  if (typeof r.targetEdgeCount === 'number') {
+    return `${r.verifiedEdgeCount ?? 0} / ${r.targetEdgeCount} 边缘节点公钥验签通过`
+  }
+  return r.status === 'VERIFIED' ? '历史 VPP 级核验记录' : '待验签'
+}
 const typeName = (value: string) => ({ pv: '光伏', storage: '储能', charger: '充电桩' }[value] || value)
 const millisTime = (value: unknown) => {
   if (!value) return '尚未收到'
@@ -81,8 +88,8 @@ async function publish() {
     const result = await api('/api/v2/grid/commands', { method: 'POST', body: { mode: mode.value, targets: targets.value } })
     detail.value = result
     drawer.value = true
-    if (result.status === 'VERIFIED') ElMessage.success(`已收到 ${result.verifiedVppCount} 个 VPP 的核验成功`)
-    else ElMessage.error('部分指令未取得核验成功，请查看各 VPP 的结果')
+    if (result.status === 'VERIFIED') ElMessage.success(`VPP 已下达新任务，${result.verifiedEdgeCount || 1} 个边缘节点公钥验签通过、校验成功`)
+    else ElMessage.error('部分边缘节点或 VPP 未完成验签校验，请查看详情')
     pageNumber.value = 1
     await refresh()
   } catch (e) { ElMessage.error((e as Error).message); await refresh() }
@@ -101,7 +108,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
   <div class="command-workspace">
     <div v-if="error" class="notice error" role="alert">{{ error }}</div>
     <section class="panel command-composer">
-      <div class="panel-heading"><div><h2>发布模拟指令</h2><p>选择目标后自动生成有功功率指令，原文直传 VPP，链上只存根哈希与定位信息。</p></div><span class="badge neutral">GRID → VPP</span></div>
+      <div class="panel-heading"><div><h2>发布模拟指令（公私钥签名摘要直达边缘验签）</h2><p>电网侧私钥对指令摘要签名 → 虚拟电厂向边缘节点下达新任务的同时传送签名后的指令摘要 → 边缘节点使用电网公钥验签通过即实现校验成功。</p></div><span class="badge neutral">GRID → VPP → EDGE 公钥验签</span></div>
       <div class="command-form-body">
         <div class="command-mode" role="group" aria-label="发布方式"><label><input v-model="mode" type="radio" value="SINGLE" :disabled="publishing">单条发布</label><label><input v-model="mode" type="radio" value="BULK" :disabled="publishing">批量发布</label></div>
         <div class="command-target-selects">
@@ -115,15 +122,15 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           <button class="ghost" :disabled="publishing || !selectedDevices.length" @click="addTargets">加入发布清单（{{ selectedDevices.length }} 台）</button>
           <div class="command-staging"><div class="command-device-heading"><b>发布清单 · {{ stagedTargets.length }} 台设备 · {{ targetVpp.toUpperCase() }}</b><button class="text-button" :disabled="publishing" @click="stagedTargets = []">清空清单</button></div><p class="help">每次只向一个 VPP 发布，可切换其所属边缘节点继续添加设备；切换 VPP 会清空清单。</p><div v-if="stagedTargets.length" class="command-target-chips"><span v-for="t in stagedTargets" :key="t.deviceId">{{ t.edgeId }} / {{ t.deviceId }}<button :disabled="publishing" :aria-label="`移除 ${t.deviceId}`" @click="stagedTargets = stagedTargets.filter(item => item.deviceId !== t.deviceId)">×</button></span></div></div>
         </template>
-        <div class="command-preview"><b>模拟内容</b><p>设置有功功率：光伏 10 kW、储能 −5 kW、充电桩 7 kW，按设备类型自动生成。</p><p>所选 VPP 的全部指令合为一个批次、整批上链一个根；VPP 读链核验后直接返回“核验成功”。本阶段到 VPP 为止。</p></div>
+        <div class="command-preview"><b>指令内容与公私钥签名摘要校验机制</b><p>设置有功功率：光伏 10 kW、储能 −5 kW、充电桩 7 kW，按设备类型自动生成；整批指令在链上锚定一个根。</p><p>① <b>电网侧（GRID）</b>：对发往各目标边缘的指令计算 SHA-256 摘要并用电网私钥（<code>grid-key-v1</code>）签名；② <b>虚拟电厂（VPP）</b>：核验后在向边缘节点下达新任务的同时，将电网签名后的指令摘要一并传送给边缘节点；③ <b>边缘节点（Edge）</b>：重算任务摘要并使用预置电网公钥验签，<b>验签通过即实现校验成功</b>。</p></div>
         <div class="command-submit"><span>{{ targets.length }} 条指令 · {{ targetVpp.toUpperCase() }} · 整批一个根</span><button class="primary" :disabled="publishing || !targets.length || targetVppCount !== 1" @click="publish">{{ publishing ? '上链并等待 VPP 核验…' : mode === 'BULK' ? '批量发布指令' : '发布指令' }}</button></div>
       </div>
     </section>
     <section class="panel command-history">
       <div class="panel-heading"><div><h2>指令发布与核验记录</h2><p>发布时间到秒，GRID 收到核验成功的时间到毫秒；所有耗时单位为 ms。</p></div><button class="ghost" @click="refresh">刷新记录</button></div>
-      <div class="table-wrap"><table><thead><tr><th>发布编号 / 方式</th><th>目标数量</th><th>发布时间</th><th>GRID 收到核验成功</th><th>验证耗时（仅根比较）</th><th>发布至收到成功</th><th>状态</th><th>操作</th></tr></thead><tbody>
-        <tr v-for="r in releases.items" :key="r.releaseId"><td><code :title="r.releaseId">{{ short(r.releaseId) }}</code><small class="cell-sub">{{ r.mode === 'BULK' ? '批量发布' : '单条发布' }}</small></td><td>{{ r.commandCount }} 条 / {{ r.vppId?.toUpperCase() || `${r.vppCount} 个 VPP` }}</td><td class="timestamp-cell"><time :datetime="r.issuedAt">{{ date(r.issuedAt) }}</time></td><td class="timestamp-cell"><time :datetime="r.allVerifiedAt">{{ millisTime(r.allVerifiedAt) }}</time></td><td class="timing command-history-verification-ms">{{ releaseComparisonTime(r) }}</td><td class="timing">{{ ms(r.publishToReceiptMs) }}</td><td><span class="badge" :class="r.status === 'VERIFIED' ? 'pass' : 'pending'">{{ statusName(r.status) }}</span></td><td><button class="text-button" :disabled="detailBusy" @click="inspect(r.releaseId)">查看指令详情</button></td></tr>
-        <tr v-if="!releases.items.length"><td colspan="8" class="empty">选择 VPP、边缘节点和设备后，发布第一条模拟指令。</td></tr>
+      <div class="table-wrap"><table><thead><tr><th>发布编号 / 方式</th><th>目标数量</th><th>边缘节点公钥验签</th><th>发布时间</th><th>GRID 收到核验成功</th><th>验证耗时（仅根比较）</th><th>发布至收到成功</th><th>状态</th><th>操作</th></tr></thead><tbody>
+        <tr v-for="r in releases.items" :key="r.releaseId"><td><code :title="r.releaseId">{{ short(r.releaseId) }}</code><small class="cell-sub">{{ r.mode === 'BULK' ? '批量发布' : '单条发布' }}</small></td><td>{{ r.commandCount }} 条 / {{ r.vppId?.toUpperCase() || `${r.vppCount} 个 VPP` }}</td><td><span class="edge-sig-pill" :class="typeof r.targetEdgeCount === 'number' && r.verifiedEdgeCount === r.targetEdgeCount ? 'ok' : ''">{{ edgeSummaryText(r) }}</span></td><td class="timestamp-cell"><time :datetime="r.issuedAt">{{ date(r.issuedAt) }}</time></td><td class="timestamp-cell"><time :datetime="r.allVerifiedAt">{{ millisTime(r.allVerifiedAt) }}</time></td><td class="timing command-history-verification-ms">{{ releaseComparisonTime(r) }}</td><td class="timing">{{ ms(r.publishToReceiptMs) }}</td><td><span class="badge" :class="r.status === 'VERIFIED' ? 'pass' : 'pending'">{{ statusName(r.status) }}</span></td><td><button class="text-button" :disabled="detailBusy" @click="inspect(r.releaseId)">查看指令详情</button></td></tr>
+        <tr v-if="!releases.items.length"><td colspan="9" class="empty">选择 VPP、边缘节点和设备后，发布第一条模拟指令。</td></tr>
       </tbody></table></div>
       <el-pagination v-if="releases.total > 10" v-model:current-page="pageNumber" :total="releases.total" :page-size="10" layout="prev, pager, next, total" />
     </section>
@@ -142,9 +149,48 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             <div><span>根哈希上链确认</span><strong>{{ ms(d.chainAnchor?.commitLatencyMs) }}</strong></div>
             <div><span>GRID 发送至收到成功</span><strong>{{ ms(d.deliveryMs) }}</strong></div>
             <div><span>GRID 发布至收到成功</span><strong>{{ ms(d.publishToReceiptMs) }}</strong></div>
+            <div><span>边缘节点公钥验签</span><strong>{{ d.receipt?.verifiedEdgeCount ?? (d.edgeVerifications?.length || 0) }} / {{ d.receipt?.targetEdgeCount ?? (d.edgeVerifications?.length || '—') }} 节点通过（{{ ms(d.receipt?.edgeVerificationMs) }}）</strong></div>
           </div>
-          <details class="command-processing-details"><summary>完整处理耗时（不计入根比较）</summary><p>VPP 完整处理 {{ fullVerificationTime(d.receipt) }} · 重算根 {{ ms(d.receipt?.hashComputeMs) }} · 独立读链 {{ ms(d.receipt?.chainQueryMs) }}<br>GRID 完成发布及成功返回检查 {{ ms(detail.publicationTotalMs) }}</p></details>
+          <section class="edge-verify-section">
+            <div class="edge-verify-header">
+              <div>
+                <h4>虚拟电厂任务下发与边缘节点公钥验签校验明细</h4>
+                <p>VPP 下达新任务（<code>VPP-EDGE-TASK-V2</code>）的同时附带传送电网侧私钥签名后的指令摘要（<code>GRID-SIGNED-DIGEST-V2</code>），边缘节点使用电网公钥（<code>grid-key-v1</code>）验签通过即校验成功。</p>
+              </div>
+              <span class="badge" :class="d.edgeVerifications?.length ? 'pass' : 'neutral'">
+                {{ d.edgeVerifications?.length ? `${d.edgeVerifications.length} 个边缘节点验签通过 · 校验成功` : '历史记录（未下发至边缘）' }}
+              </span>
+            </div>
+            <div v-if="d.edgeVerifications?.length" class="table-wrap">
+              <table class="edge-verify-table">
+                <thead>
+                  <tr>
+                    <th>边缘节点</th>
+                    <th>VPP 新任务 ID</th>
+                    <th>调控设备数</th>
+                    <th>电网指令摘要（SHA-256）</th>
+                    <th>电网私钥签名摘要凭证</th>
+                    <th>边缘公钥验签耗时</th>
+                    <th>验签与校验结论</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="ev in d.edgeVerifications" :key="ev.edgeId">
+                    <td><b>{{ ev.edgeId }}</b></td>
+                    <td><code :title="ev.taskId">{{ short(ev.taskId) }}</code></td>
+                    <td>{{ ev.commandCount }} 台</td>
+                    <td><code :title="ev.commandDigest">{{ short(ev.commandDigest) }}</code><small class="cell-sub">重算摘要比对一致 ✓</small></td>
+                    <td><code :title="ev.gridDigestSignature?.value">{{ short(ev.gridDigestSignature?.value) }}</code><small class="cell-sub">{{ ev.receipt?.gridKeyId }} · ECDSA-secp256k1</small></td>
+                    <td class="timing">{{ ms(ev.receipt?.verifyDurationMs, 3) }}</td>
+                    <td><span class="badge pass">电网公钥验签通过 · 校验成功</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+          <details class="command-processing-details"><summary>完整处理耗时（不计入根比较）</summary><p>VPP 完整处理 {{ fullVerificationTime(d.receipt) }} · 重算根 {{ ms(d.receipt?.hashComputeMs) }} · 独立读链 {{ ms(d.receipt?.chainQueryMs) }} · 下发边缘并验签 {{ ms(d.receipt?.edgeVerificationMs) }}<br>GRID 完成发布及全部回执核验 {{ ms(detail.publicationTotalMs) }}</p></details>
           <dl class="detail-list command-evidence"><dt>GRID 提交的指令根</dt><dd class="full-hash">{{ d.rootHash }}</dd><dt>VPP 独立读链取得的根</dt><dd class="full-hash">{{ d.receipt?.chainRootHash || '尚未取得' }}</dd><dt>交易哈希 / 合约地址</dt><dd class="full-hash">{{ d.chainAnchor?.txHash || '未取得' }}<br>{{ d.chainAnchor?.registryAddress }}</dd></dl>
+          <ChainTimestampInspector :anchor="d.chainAnchor" title="指令批次根上链各时间节点时间戳" compact />
           <div class="table-wrap"><table class="command-items"><thead><tr><th>指令 ID</th><th>边缘节点</th><th>设备编号</th><th>模拟指令内容</th><th>发布时间</th></tr></thead><tbody><tr v-for="c in d.commands" :key="c.commandId"><td><code :title="c.commandId">{{ short(c.commandId) }}</code></td><td>{{ c.edgeId }}</td><td>{{ c.deviceId }}</td><td>设置有功功率 {{ c.params.activePowerKw }} kW</td><td class="timestamp-cell"><time :datetime="c.issuedAt">{{ date(c.issuedAt) }}</time></td></tr></tbody></table></div>
           <details class="command-json"><summary>查看原始指令与签名证据</summary><pre class="json-view">{{ JSON.stringify(d, null, 2) }}</pre></details>
         </section>

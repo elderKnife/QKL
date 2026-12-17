@@ -54,7 +54,7 @@ def create_app(config):
         if request.method == 'POST':
             if request.headers.get('X-Prototype-Request') != '1':
                 return jsonify({'error': {'code':'FORBIDDEN','message':'缺少请求标识'}}),403
-            if (request.path.endswith('/verify') or request.path == '/api/v2/grid/commands') and session['user']['role'] != 'grid':
+            if (request.path.endswith(('/verify', '/simulate-tamper', '/restore')) or request.path == '/api/v2/grid/commands') and session['user']['role'] != 'grid':
                 return jsonify({'error': {'code':'FORBIDDEN','message':'请使用 GRID 账户执行此操作'}}),403
 
     @app.get('/healthz')
@@ -148,6 +148,14 @@ def create_app(config):
     @app.post('/api/v2/grid/groups/<gid>/verify')
     def verify(gid):
         return jsonify(remote(grid_url+'/api/v2/groups/'+gid+'/verify','POST',{},120))
+
+    @app.post('/api/v2/grid/groups/<gid>/simulate-tamper')
+    def simulate_tamper(gid):
+        return jsonify(remote(grid_url+'/api/v2/groups/'+gid+'/simulate-tamper','POST',read_json(request),120))
+
+    @app.post('/api/v2/grid/groups/<gid>/restore')
+    def restore_group(gid):
+        return jsonify(remote(grid_url+'/api/v2/groups/'+gid+'/restore','POST',{},120))
 
     @app.get('/')
     def index():
